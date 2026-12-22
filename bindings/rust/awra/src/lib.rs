@@ -15,6 +15,16 @@
 
 pub use awra_sys as ffi;
 
+/// Select GPU rendering for subsequently created windows on the UI thread.
+/// BUI_GPU overrides this preference. Device creation may fall back to software.
+#[cfg(feature = "gpu")]
+pub fn set_gpu_default(enabled: bool) {
+    extern "C" {
+        fn BUI_gpu_set_default(on: std::os::raw::c_int);
+    }
+    unsafe { BUI_gpu_set_default(enabled.into()) }
+}
+
 pub mod accessible;
 mod collection;
 mod compat;

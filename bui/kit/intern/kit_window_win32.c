@@ -313,8 +313,14 @@ static void host_request(void *data)
 {
   BKWindow *win = (BKWindow *)data;
   if (win->hwnd && !win->render_pending) {
-    win->render_pending = 1;
-    PostMessageW(win->hwnd, WM_BK_RENDER, 0, 0);
+    /* The native sizing loop dispatches posted messages before input.
+     * Let it process the drag and button release between video frames. */
+    if (win->user_sizing && SetTimer(win->hwnd, ID_ANIM, 16, NULL)) {
+      win->render_pending = 1;
+    }
+    else {
+      win->render_pending = PostMessageW(win->hwnd, WM_BK_RENDER, 0, 0);
+    }
   }
 }
 
@@ -457,6 +463,10 @@ static double frame_ms(const BKWindow *win)
 
 static void do_render(BKWindow *win)
 {
+  if (IsIconic(win->hwnd)) {
+    win->full = 1;
+    return;
+  }
   RECT rc;
   GetClientRect(win->hwnd, &rc);
   const int w = BK_MAX(1, rc.right - rc.left), h = BK_MAX(1, rc.bottom - rc.top);
@@ -473,11 +483,12 @@ static void do_render(BKWindow *win)
   if (BUI_raster_gpu_poll(win->raster)) {
     win->full = 1; /* the renderer changed: its frame starts empty */
   }
-  const int regions = BK_render(win->ctx, win->raster, w, h, win->full);
-  QueryPerformanceCounter(&t1);
+  const int full = win->full;
   win->full = 0;
-  if (regions || resized) {
-    BUI_raster_present_native(win->raster, win->hwnd, resized);
+  const int regions = BK_render(win->ctx, win->raster, w, h, full);
+  QueryPerformanceCounter(&t1);
+  if (regions || resized || full) {
+    BUI_raster_present_native(win->raster, win->hwnd, resized || full);
     win->frames++;
   }
   win32_popups_render(win); /* BUI-Awra */
@@ -1077,7 +1088,6 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
       EndPaint(hwnd, &ps);
       win->full = 1;
       do_render(win);
-      BUI_raster_present_native(win->raster, hwnd, 1);
       return 0;
     }
     case WM_ERASEBKGND:
@@ -1157,6 +1167,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_ENTERSIZEMOVE:
     case WM_EXITSIZEMOVE:
       win->user_sizing = msg == WM_ENTERSIZEMOVE;
+      if (!win->user_sizing && KillTimer(hwnd, ID_ANIM)) {
+        win->render_pending = 0;
+        host_request(win);
+      }
       break;
     case WM_GETMINMAXINFO: {
       MINMAXINFO *mm = (MINMAXINFO *)lp;
@@ -1249,7 +1263,12 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
       return 0;
     }
     case WM_TIMER:
-      if (wp == ID_TIP) {
+      if (wp == ID_ANIM) {
+        if (KillTimer(hwnd, ID_ANIM)) {
+          win->render_pending = PostMessageW(hwnd, WM_BK_RENDER, 0, 0);
+        }
+      }
+      else if (wp == ID_TIP) {
         KillTimer(hwnd, ID_TIP);
         BK_timer(ctx, win->tip_id);
       }
@@ -1760,7 +1779,17 @@ void BK_window_wm(BKWindow *win, const char *key, double a, double b)
   }
   else if (!strcmp(key, "state")) {
     static const int show[4] = {SW_RESTORE, SW_MINIMIZE, SW_HIDE, SW_MAXIMIZE};
-    ShowWindow(h, show[BK_CLAMP((int)a, 0, 3)]);
+    /* Awra sends state 4 for fullscreen and 0 to restore the previous
+     * placement (which may itself have been maximized). */
+    if ((int)a == 4) {
+      set_fullscreen(win, 1);
+    }
+    else if ((int)a == 0 && win->fullscreen) {
+      set_fullscreen(win, 0);
+    }
+    else {
+      ShowWindow(h, show[BK_CLAMP((int)a, 0, 3)]);
+    }
   }
   else if (!strcmp(key, "lift") || !strcmp(key, "lower")) {
     SetWindowPos(h, key[1] == 'i' ? HWND_TOP : HWND_BOTTOM, 0, 0, 0, 0,
@@ -1870,11 +1899,13 @@ static void wait_for_messages(int timeout)
  * messages before input, and an animation posts its next frame from the one
  * it draws: the pointer waited for the animation's last frame, so a hover
  * fading in held the next row's hover back (menus followed the pointer in
- * steps). Only the pointer: keys stay in order with the WM_CHAR posted for
- * them. */
+ * steps). Include the resize borders and the entire keyboard range, so
+ * translated WM_CHAR messages stay ordered with the keys. */
 static BOOL next_message(MSG *msg)
 {
   return PeekMessageW(msg, NULL, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE) ||
+         PeekMessageW(msg, NULL, WM_NCMOUSEMOVE, WM_NCXBUTTONDBLCLK, PM_REMOVE) ||
+         PeekMessageW(msg, NULL, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE) ||
          PeekMessageW(msg, NULL, 0, 0, PM_REMOVE);
 }
 
@@ -1920,7 +1951,9 @@ int BK_window_pump(void)
     }
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
-    if (g_stop && g_stop()) {
+    /* A frame may immediately queue its successor. A nonblocking pump
+     * must return to its caller even during continuous playback. */
+    if ((g_stop && g_stop()) || msg.message == WM_BK_RENDER) {
       break;
     }
   }

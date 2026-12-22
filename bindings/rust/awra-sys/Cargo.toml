@@ -7,6 +7,9 @@ license = "GPL-3.0-or-later"
 links = "awra"
 build = "build.rs"
 
+[features]
+gpu = []
+
 [lib]
 path = "src/lib.rs"
 

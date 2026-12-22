@@ -5,5 +5,8 @@ edition = "2021"
 description = "Safe Rust API for Awra 2, the frosted-glass UI framework on BUI"
 license = "GPL-3.0-or-later"
 
+[features]
+gpu = ["awra-sys/gpu"]
+
 [dependencies]
 awra-sys = { path = "../awra-sys" }

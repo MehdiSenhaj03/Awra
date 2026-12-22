@@ -44,6 +44,7 @@ fn main() {
     } else {
         let mut cfg = cmake::Config::new(&root);
         cfg.define("AWRA_SHOWCASE", "OFF")
+            .define("AWRA_GPU", if cfg!(feature = "gpu") { "ON" } else { "OFF" })
             .define("AWRA_TESTS", "OFF")
             .define("CMAKE_POLICY_VERSION_MINIMUM", "3.5")
             .profile("Release")
