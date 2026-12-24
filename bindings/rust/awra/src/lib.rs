@@ -38,6 +38,8 @@ mod tilegrid;
 mod widget;
 mod widgets;
 pub use tilegrid::TileGrid;
+mod wave_range;
+pub use wave_range::WaveRange;
 mod files;
 mod texture_data;
 mod video;
