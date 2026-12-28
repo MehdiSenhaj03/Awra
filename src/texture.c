@@ -7,6 +7,17 @@
 
 #include "GPU_raster.h"
 
+/* A texture's pixels at a size it is drawn at. */
+typedef struct AwraKept {
+  uint32_t *px;
+  int w, h;
+  float geom[10];
+  uint64_t key;
+} AwraKept;
+
+/* a shared texture shows at two sizes at once (two views side by side) */
+enum { KEPT_SIZES = 2 };
+
 struct AwraTexture {
   int refs; /* atomic: textures may be made and dropped off the UI thread */
   int w, h;
@@ -24,14 +35,11 @@ struct AwraTexture {
   uint32_t **mips; /* levels 1.. (level 0: px, or its ARGB copy in mip0) */
   int *mip_w, *mip_h, nmips;
   uint32_t *mip0;
-  uint32_t *small;
-  int small_w, small_h;
-  float small_geom[10];
-  uint64_t small_key;
-  /* the geometry it was last drawn at without a kept copy: a copy is made
-   * once the same geometry comes twice (a scroll), never while it moves */
-  float seen_geom[10];
-  bool seen;
+  AwraKept kept[KEPT_SIZES]; /* the last used first */
+  /* the last geometries drawn: its pixels at one are kept once the same
+   * comes twice (a scroll, one icon on many rows), never while it moves */
+  float seen[KEPT_SIZES][10];
+  int nseen;
 };
 
 static uint64_t g_texture_keys = 1;
@@ -256,9 +264,11 @@ void awra_texture_unref(AwraTexture *t)
     return;
   }
   BUI_image_forget(t->key);
-  if (t->small) {
-    BUI_image_forget(t->small_key);
-    free(t->small);
+  for (int i = 0; i < KEPT_SIZES; i++) {
+    if (t->kept[i].px) {
+      BUI_image_forget(t->kept[i].key);
+      free(t->kept[i].px);
+    }
   }
   for (int i = 0; i < t->nmips; i++) {
     free(t->mips[i]);
@@ -542,11 +552,39 @@ static float gsk_coverage(float px, float py, float x0, float y0, float x1, floa
   return cov;
 }
 
-/* A texture drawn smaller than half its size: each device pixel sampled
- * trilinearly from the mipmaps at its centre, times GSK's coverage, into a
- * pixmap on the pixel grid (kept while the geometry stays). */
-static bool texture_sampled(AwraTexture *t, float bx, float by, float bw, float bh, const float src[4], float radius, bool mips, bool settled,
-                            int *r_x, int *r_y)
+/* What a level gives along a row, the same for all of its rows: the two
+ * texels each device pixel lies between, and how far from the first. */
+typedef struct Column {
+  int a, b;
+  float f;
+} Column;
+
+static Column column(float u, int w)
+{
+  u -= 0.5f;
+  int x = (int)u;
+  x -= (float)x > u; /* floorf */
+  return (Column){BK_MAX(0, BK_MIN(w - 1, x)), BK_MAX(0, BK_MIN(w - 1, x + 1)), u - (float)x};
+}
+
+/* `bilinear` between two rows of a level */
+static inline Pixel between(const uint32_t *ra, const uint32_t *rb, Column x, float fy)
+{
+  Pixel p = pixel_scale(pixel_load(ra[x.a]), (1.0f - x.f) * (1.0f - fy));
+  p = pixel_add(p, pixel_scale(pixel_load(ra[x.b]), x.f * (1.0f - fy)));
+  p = pixel_add(p, pixel_scale(pixel_load(rb[x.a]), (1.0f - x.f) * fy));
+  return pixel_add(p, pixel_scale(pixel_load(rb[x.b]), x.f * fy));
+}
+
+/* the most a texture drawn larger than it is weighs, kept, in pixels */
+#define KEPT_ENLARGED (384.0f * 384.0f)
+
+/* A texture drawn at another size than its own: each device pixel sampled
+ * at its centre (trilinearly from the mipmaps at less than half the size),
+ * times GSK's coverage, into a pixmap on the pixel grid, kept while the
+ * geometry stays. NULL: to be drawn directly. */
+static const AwraKept *texture_sampled(AwraTexture *t, float bx, float by, float bw, float bh, const float src[4],
+                                       float radius, bool mips, bool settled, int *r_x, int *r_y)
 {
   const int X0 = (int)floorf(bx), Y0 = (int)floorf(by);
   const int X1 = (int)ceilf(bx + bw), Y1 = (int)ceilf(by + bh);
@@ -554,25 +592,29 @@ static bool texture_sampled(AwraTexture *t, float bx, float by, float bw, float 
   *r_x = X0;
   *r_y = Y0;
   const float geom[10] = {bx - X0, by - Y0, bw, bh, src[0], src[1], src[2], src[3], radius, mips ? 1.0f : 0.0f};
-  if (t->small && t->small_w == dw && t->small_h == dh && !memcmp(t->small_geom, geom, sizeof(geom))) {
-    return true;
+  for (int i = 0; i < KEPT_SIZES; i++) {
+    const AwraKept k = t->kept[i];
+    if (k.px && k.w == dw && k.h == dh && !memcmp(k.geom, geom, sizeof(geom))) {
+      memmove(t->kept + 1, t->kept, sizeof(AwraKept) * (size_t)i);
+      t->kept[0] = k;
+      return t->kept;
+    }
   }
   if (settled) {
     /* drawn once more at a geometry not seen just before: it is moving (an
      * animation, a zoom), and is drawn directly until it stays */
-    const bool again = t->seen && !memcmp(t->seen_geom, geom, sizeof(geom));
-    memcpy(t->seen_geom, geom, sizeof(geom));
-    t->seen = true;
+    bool again = false;
+    for (int i = 0; i < KEPT_SIZES && i < t->nseen; i++) {
+      again |= !memcmp(t->seen[i], geom, sizeof(geom));
+    }
     if (!again) {
-      return false;
+      memcpy(t->seen[t->nseen < KEPT_SIZES ? t->nseen : t->nseen % KEPT_SIZES], geom, sizeof(geom));
+      t->nseen = t->nseen + 1 < 2 * KEPT_SIZES ? t->nseen + 1 : KEPT_SIZES;
+      return NULL;
     }
   }
   if (dw <= 0 || dh <= 0 || BUI_pixmap_yuv(t->format) || (mips && !make_mips(t))) {
-    return false;
-  }
-  uint32_t *out = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)dw * dh);
-  if (!out) {
-    return false;
+    return NULL;
   }
   /* texels per device pixel: GL's lambda = log2(rho) */
   const float sx = src[2] / bw, sy = src[3] / bh;
@@ -582,11 +624,27 @@ static bool texture_sampled(AwraTexture *t, float bx, float by, float bw, float 
   const float mix = d2 > d1 ? fminf(1.0f, fmaxf(0.0f, lambda - floorf(lambda))) : 0.0f;
   int w1, h1, w2, h2;
   const uint32_t *l1 = level(t, d1, &w1, &h1), *l2 = level(t, d2, &w2, &h2);
+  uint32_t *out = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)dw * dh);
+  Column *columns = (Column *)malloc(sizeof(Column) * 2 * (size_t)dw);
+  if (!out || !columns || !l1 || !l2) {
+    free(out);
+    free(columns);
+    return NULL;
+  }
+  for (int x = 0; x < dw; x++) {
+    const float px = (float)(X0 + x) + 0.5f;
+    const float u = (src[0] + (px - bx) * sx) / t->w; /* normalized */
+    columns[2 * x] = column(u * w1, w1);
+    columns[2 * x + 1] = column(u * w2, w2);
+  }
   /* away from the edges and the corners, a pixel is covered whole */
   const float in = radius > 0.0f ? fminf(radius, fminf(bw, bh) * 0.5f) : 0.0f;
   for (int y = 0; y < dh; y++) {
     const float py = (float)(Y0 + y) + 0.5f;
-    const float v = (src[1] + (py - by) * sy) / t->h; /* normalized */
+    const float v = (src[1] + (py - by) * sy) / t->h;
+    const Column r1 = column(v * h1, h1), r2 = column(v * h2, h2);
+    const uint32_t *a1 = l1 + (size_t)r1.a * w1, *b1 = l1 + (size_t)r1.b * w1;
+    const uint32_t *a2 = l2 + (size_t)r2.a * w2, *b2 = l2 + (size_t)r2.b * w2;
     const bool row_in = py - 1.0f >= by && py + 1.0f <= by + bh;
     const bool row_mid = py - 1.0f >= by + in && py + 1.0f <= by + bh - in;
     for (int x = 0; x < dw; x++) {
@@ -598,24 +656,24 @@ static bool texture_sampled(AwraTexture *t, float bx, float by, float bw, float 
         out[(size_t)y * dw + x] = 0;
         continue;
       }
-      const float u = (src[0] + (px - bx) * sx) / t->w;
-      Pixel p = bilinear(l1, w1, h1, u * w1, v * h1);
+      Pixel p = between(a1, b1, columns[2 * x], r1.f);
       if (mix > 0.0f) {
-        p = pixel_mix(p, bilinear(l2, w2, h2, u * w2, v * h2), mix);
+        p = pixel_mix(p, between(a2, b2, columns[2 * x + 1], r2.f), mix);
       }
       out[(size_t)y * dw + x] = pixel_pack(whole ? p : pixel_scale(p, cov));
     }
   }
-  if (t->small) {
-    BUI_image_forget(t->small_key);
-    free(t->small);
+  free(columns);
+  /* in the place of the one not used for longest */
+  AwraKept *last = &t->kept[KEPT_SIZES - 1];
+  if (last->px) {
+    BUI_image_forget(last->key);
+    free(last->px);
   }
-  t->small = out;
-  t->small_w = dw;
-  t->small_h = dh;
-  memcpy(t->small_geom, geom, sizeof(geom));
-  t->small_key = (1ull << 63) | next_key();
-  return true;
+  memmove(t->kept + 1, t->kept, sizeof(AwraKept) * (KEPT_SIZES - 1));
+  t->kept[0] = (AwraKept){.px = out, .w = dw, .h = dh, .key = (1ull << 63) | next_key()};
+  memcpy(t->kept[0].geom, geom, sizeof(geom));
+  return t->kept;
 }
 
 void awra_paint_texture(AwraDraw *d, const AwraTexture *t, AwraBox b, float radius, int fit)
@@ -708,14 +766,19 @@ void awra_paint_texture_filtered(AwraDraw *d, const AwraTexture *t, AwraBox b, f
    * of them at every frame */
   const bool far = t->w > 2.0f * bw * t->w / src[2] || t->h > 2.0f * bh * t->h / src[3];
   const bool reduced = bw < src[2] - 0.5f || bh < src[3] - 0.5f;
-  const bool once = (filter & BUI_IMAGE_MIPMAP_AUTO) && (reduced || radius > 0.0f) && bw <= src[2] + 0.5f &&
-                    bh <= src[3] + 0.5f;
+  /* larger than its texture too, up to a thumbnail's size: what is kept then
+   * weighs more than the texture, and a photo enlarged is not worth it */
+  const bool enlarged = bw > src[2] + 0.5f || bh > src[3] + 0.5f;
+  const bool once = (filter & BUI_IMAGE_MIPMAP_AUTO) && (reduced || enlarged || radius > 0.0f) &&
+                    (!enlarged || bw * bh <= KEPT_ENLARGED);
   if ((far || once) && !BUI_pixmap_yuv(t->format)) {
     int X, Y;
     /* at the draw shift (raster-shift.h): its pixels are placed whole */
-    if (texture_sampled((AwraTexture *)t, bx + awra_shift_x, by + awra_shift_y, bw, bh, src, radius, far, !far, &X, &Y)) {
-      const BuiPixmap spm = {t->small, t->small_w, t->small_h, t->small_key, BUI_PIXMAP_ARGB, 0};
-      BUI_raster_image(d->r, (float)X, (float)Y, (float)t->small_w, (float)t->small_h, &spm, NULL, d->opacity, 0);
+    const AwraKept *k = texture_sampled((AwraTexture *)t, bx + awra_shift_x, by + awra_shift_y, bw, bh, src, radius,
+                                        far, !far, &X, &Y);
+    if (k) {
+      const BuiPixmap spm = {k->px, k->w, k->h, k->key, BUI_PIXMAP_ARGB, 0};
+      BUI_raster_image(d->r, (float)X, (float)Y, (float)k->w, (float)k->h, &spm, NULL, d->opacity, 0);
       return;
     }
   }

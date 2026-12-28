@@ -1,6 +1,7 @@
-/* Thumbnails drawn smaller than they are: what the vectorized resampling
+/* Thumbnails drawn smaller, or larger, than they are: what the vectorized resampling
  * writes is, pixel for pixel, what the plain one below does (the levels, the
- * mix of two of them, the edges and the rounded corners).
+ * mix of two of them, the edges and the rounded corners). What is drawn at
+ * two sizes in turn is made once for each.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
@@ -93,9 +94,9 @@ int main(void)
     const uint32_t r = ((seed >> 16) & 255) * a / 255, g = ((seed >> 8) & 255) * a / 255, b = (seed & 255) * a / 255;
     px[i] = a << 24 | r << 16 | g << 8 | b;
   }
-  static uint32_t want[W * H * 2];
+  static uint32_t want[W * H * 4];
   int failures = 0, cases = 0;
-  for (int size = 9; size <= 250; size += 13) {
+  for (int size = 9; size <= 420; size += 13) {
     for (int k = 0; k < 6; k++) {
       AwraTexture *t = awra_texture_new_argb(px, W, H);
       const float bx = 3.0f + (k % 3) * 0.37f, by = 5.0f + (k % 2) * 0.5f;
@@ -104,7 +105,8 @@ int main(void)
       const float radius = k < 2 ? 0.0f : k * 3.0f;
       const bool mips = src[2] > 2.0f * bw;
       int X, Y;
-      if (!texture_sampled(t, bx, by, bw, bh, src, radius, mips, false, &X, &Y)) {
+      const AwraKept *kept = texture_sampled(t, bx, by, bw, bh, src, radius, mips, false, &X, &Y);
+      if (!kept) {
         fprintf(stderr, "FAIL size %d case %d: not sampled\n", size, k);
         failures++;
         awra_texture_unref(t);
@@ -112,16 +114,40 @@ int main(void)
       }
       reference(t, bx, by, bw, bh, src, radius, mips, want);
       int off = 0;
-      for (int i = 0; i < t->small_w * t->small_h; i++) {
-        off += t->small[i] != want[i];
+      for (int i = 0; i < kept->w * kept->h; i++) {
+        off += kept->px[i] != want[i];
       }
       if (off) {
-        fprintf(stderr, "FAIL size %d case %d: %d pixels of %d differ\n", size, k, off, t->small_w * t->small_h);
+        fprintf(stderr, "FAIL size %d case %d: %d pixels of %d differ\n", size, k, off, kept->w * kept->h);
         failures++;
       }
       cases++;
       awra_texture_unref(t);
     }
+  }
+  {
+    AwraTexture *t = awra_texture_new_argb(px, W, H);
+    const float src[4] = {0.0f, 0.0f, W, H};
+    const uint32_t *first[2] = {NULL, NULL};
+    int X, Y, made = 0;
+    for (int frame = 0; frame < 6; frame++) {
+      for (int k = 0; k < 2; k++) {
+        const AwraKept *kept = texture_sampled(t, 0, 0, 120.0f + 40 * k, 90.0f + 30 * k, src, 5, false, true, &X, &Y);
+        /* the first time it may be moving: drawn directly */
+        if ((kept != NULL) != (frame > 0)) {
+          failures++;
+        }
+        if (kept && kept->px != first[k]) {
+          first[k] = kept->px;
+          made++;
+        }
+      }
+    }
+    if (failures || made != 2) {
+      fprintf(stderr, "FAIL two sizes in turn: made %d times, %d failures\n", made, failures);
+      failures++;
+    }
+    awra_texture_unref(t);
   }
   printf("texture reduced: %s (%d cases)\n", failures ? "FAILED" : "ok", cases);
   return failures ? 1 : 0;
