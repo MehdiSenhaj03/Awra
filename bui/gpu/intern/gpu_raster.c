@@ -3068,6 +3068,7 @@ typedef struct TextRun {
   uint8_t ydep : 1;        /* BUI-Awra: glyphs off the baseline: the mask depends on sy */
   int16_t sx, sy;          /* BUI-Awra: the origin's offset from whole pixels the mask was
                             * built for, in 1/32768 px ([-16384, 16384)) */
+  unsigned used;           /* BUI-Awra: g_run_epoch when last asked for or drawn */
 } TextRun;
 
 /* BUI-Awra: a cluster of a run (characters shaped together): its byte
@@ -3085,6 +3086,13 @@ struct RunCluster {
 #define RUN_MAX_FILL 6000
 static TextRun *g_runs = NULL;
 static int g_run_count = 0;
+/* BUI-Awra: advances every RUN_EPOCH new runs. A full cache lets go of the
+ * runs not used in the last two epochs and keeps the others: thrown away
+ * whole, all the text on screen was shaped and drawn again within one frame
+ * (50 to 90 ms, every few thousand names scrolled through). */
+#define RUN_EPOCH (RUN_MAX_FILL / 4)
+static unsigned g_run_epoch = 1;
+static int g_run_new = 0;
 static unsigned g_text_gen = 1; /* bumped whenever runs or fonts are freed */
 
 /* backend */
@@ -3096,6 +3104,27 @@ static float be_measure(const TextRun *e, float r_ext[3]);
 static void be_build(TextRun *e, const FontSlot *s);
 static void be_flush_glyphs(void);
 
+static void run_free(TextRun *e)
+{
+  if (e->text) {
+    free(e->text - e->pre);
+  }
+  free(e->mask);
+  if (e->gl) {
+    free(e->gl->gid);
+    free(e->gl->gx);
+    free(e->gl->gy);
+    free(e->gl->gslot);
+    free(e->gl);
+  }
+  free(e->col);
+  if (e->car) {
+    free(e->car->cl);
+    free(e->car->cur);
+    free(e->car);
+  }
+}
+
 static void runs_flush(void)
 {
   g_text_gen++;
@@ -3103,26 +3132,44 @@ static void runs_flush(void)
     return;
   }
   for (int i = 0; i < RUN_CAP; i++) {
-    if (g_runs[i].text) {
-      free(g_runs[i].text - g_runs[i].pre);
-    }
-    free(g_runs[i].mask);
-    if (g_runs[i].gl) {
-      free(g_runs[i].gl->gid);
-      free(g_runs[i].gl->gx);
-      free(g_runs[i].gl->gy);
-      free(g_runs[i].gl->gslot);
-      free(g_runs[i].gl);
-    }
-    free(g_runs[i].col);
-    if (g_runs[i].car) {
-      free(g_runs[i].car->cl);
-      free(g_runs[i].car->cur);
-      free(g_runs[i].car);
-    }
+    run_free(&g_runs[i]);
   }
   memset(g_runs, 0, sizeof(TextRun) * RUN_CAP);
   g_run_count = 0;
+}
+
+/* BUI-Awra: makes room in a full cache; what is in use stays. */
+static void runs_evict(void)
+{
+  TextRun *kept = (TextRun *)calloc(RUN_CAP, sizeof(TextRun));
+  if (!kept) {
+    runs_flush();
+    return;
+  }
+  g_text_gen++; /* the runs kept move */
+  int n = 0;
+  for (int i = 0; i < RUN_CAP; i++) {
+    TextRun *e = &g_runs[i];
+    if (e->hash == 0) {
+      continue;
+    }
+    if (g_run_epoch - e->used >= 2) {
+      run_free(e);
+      continue;
+    }
+    int idx = (int)(e->hash & (RUN_CAP - 1));
+    while (kept[idx].hash != 0) {
+      idx = (idx + 1) & (RUN_CAP - 1);
+    }
+    kept[idx] = *e;
+    n++;
+  }
+  free(g_runs);
+  g_runs = kept;
+  g_run_count = n;
+  if (n > RUN_MAX_FILL - RUN_EPOCH) {
+    runs_flush(); /* nearly all of it in use: it would be full again at once */
+  }
 }
 
 static void fonts_flush(void)
@@ -3263,12 +3310,13 @@ static TextRun *run_get_part(int font, int dir, const char *s, int len, int pfro
         memcmp(e->text - e->pre, g_ctx.pre, (size_t)e->pre) == 0 &&
         memcmp(e->text + len, g_ctx.post, (size_t)e->post) == 0)
     {
+      e->used = g_run_epoch;
       return e;
     }
     idx = (idx + 1) & (RUN_CAP - 1);
   }
   if (g_run_count >= RUN_MAX_FILL) {
-    runs_flush();
+    runs_evict();
     return run_get_part(font, dir, s, len, pfrom, pto);
   }
   TextRun *e = &g_runs[idx];
@@ -3292,6 +3340,11 @@ static TextRun *run_get_part(int font, int dir, const char *s, int len, int pfro
   e->pfrom = pfrom;
   e->pto = pto;
   g_run_count++;
+  if (++g_run_new >= RUN_EPOCH) {
+    g_run_new = 0;
+    g_run_epoch++;
+  }
+  e->used = g_run_epoch;
   float ext[3] = {0.0f, 0.0f, 1.0f};
   e->advance = be_measure(e, ext);
   e->ext_asc = ext[0];
@@ -3436,6 +3489,7 @@ void BUI_raster_text_run(BuiRaster *r, float x, float y, const BuiTextRun *run, 
   if (!e || (!e->mask && !e->ncol) || p.a <= 0) {
     return;
   }
+  ((TextRun *)e)->used = g_run_epoch; /* a prepared run is drawn without being asked for again */
   if (e->ncol) {
     /* BUI-Awra: colour glyphs keep their colours; the text's alpha fades them */
     run_draw_color(r, e, x, y, rgba[3]);
@@ -5211,6 +5265,7 @@ typedef struct GlyphBmp {
   uint32_t key; /* 0 = empty */
   int16_t w, h, xoff, yoff;
   uint8_t color; /* BUI-Awra: `bits` are premultiplied 0xAARRGGBB pixels (emoji) */
+  unsigned used; /* BUI-Awra: g_glyph_epoch when last asked for */
   uint8_t *bits;
 } GlyphBmp;
 
@@ -5218,6 +5273,15 @@ typedef struct GlyphBmp {
 #  define GLYPH_MAX_FILL 3000
 static GlyphBmp *g_glyphs = NULL;
 static int g_glyph_count = 0;
+/* BUI-Awra: as the runs: advances every GLYPH_EPOCH new glyphs */
+#  define GLYPH_EPOCH (GLYPH_MAX_FILL / 4)
+static unsigned g_glyph_epoch = 1;
+static int g_glyph_new = 0;
+
+static uint32_t glyph_index(uint32_t key)
+{
+  return (key * 2654435761u) >> 20 & (GLYPH_CAP - 1);
+}
 
 static void be_flush_glyphs(void)
 {
@@ -5230,6 +5294,40 @@ static void be_flush_glyphs(void)
   }
   memset(g_glyphs, 0, sizeof(GlyphBmp) * GLYPH_CAP);
   g_glyph_count = 0;
+}
+
+/* BUI-Awra: makes room in a full cache; the glyphs in use stay. */
+static void glyphs_evict(void)
+{
+  GlyphBmp *kept = (GlyphBmp *)calloc(GLYPH_CAP, sizeof(GlyphBmp));
+  if (!kept) {
+    be_flush_glyphs();
+    return;
+  }
+  g_text_gen++;
+  int n = 0;
+  for (int i = 0; i < GLYPH_CAP; i++) {
+    const GlyphBmp *g = &g_glyphs[i];
+    if (g->key == 0) {
+      continue;
+    }
+    if (g_glyph_epoch - g->used >= 2) {
+      free(g->bits);
+      continue;
+    }
+    uint32_t idx = glyph_index(g->key);
+    while (kept[idx].key != 0) {
+      idx = (idx + 1) & (GLYPH_CAP - 1);
+    }
+    kept[idx] = *g;
+    n++;
+  }
+  free(g_glyphs);
+  g_glyphs = kept;
+  g_glyph_count = n;
+  if (n > GLYPH_MAX_FILL - GLYPH_EPOCH) {
+    be_flush_glyphs();
+  }
 }
 
 #  if TEXT_FT
@@ -5531,22 +5629,28 @@ static const GlyphBmp *glyph_get(int slot, const FontSlot *s, int glyph, int pha
   }
   /* phase: x quarter in bits 0-1, y quarter in bits 2-3 */
   const uint32_t key = (((uint32_t)slot + 1) << 24) ^ ((uint32_t)glyph << 4) ^ (uint32_t)phase;
-  uint32_t idx = (key * 2654435761u) >> 20 & (GLYPH_CAP - 1);
+  uint32_t idx = glyph_index(key);
   for (;;) {
     GlyphBmp *g = &g_glyphs[idx];
     if (g->key == 0) {
       break;
     }
     if (g->key == key) {
+      g->used = g_glyph_epoch;
       return g;
     }
     idx = (idx + 1) & (GLYPH_CAP - 1);
   }
   if (g_glyph_count >= GLYPH_MAX_FILL) {
-    be_flush_glyphs();
+    glyphs_evict();
     return glyph_get(slot, s, glyph, phase);
   }
   GlyphBmp *g = &g_glyphs[idx];
+  if (++g_glyph_new >= GLYPH_EPOCH) {
+    g_glyph_new = 0;
+    g_glyph_epoch++;
+  }
+  g->used = g_glyph_epoch;
   const stbtt_fontinfo *info = &g_faces[s->face].info;
   int w = 0, h = 0, xo = 0, yo = 0;
 #  if TEXT_FT
