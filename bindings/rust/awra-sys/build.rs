@@ -51,6 +51,11 @@ fn main() {
             .build_target("awra");
         if target_env == "msvc" {
             cfg.static_crt(false);
+            // the cmake crate puts its own flags in the place of CMake's for
+            // Release, without these: all of the C would be built unoptimized
+            for flag in ["/O2", "/Ob2", "/DNDEBUG"] {
+                cfg.cflag(flag).cxxflag(flag);
+            }
         }
         cfg.build().join("build")
     };
