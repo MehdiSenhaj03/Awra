@@ -111,6 +111,8 @@ static void wake_cb(void)
 }
 
 static void ref_retain(void *ref);
+static void ticks_stop_for(AwraWidget *w);
+
 static void ref_release(void *ref);
 
 static void init_default_direction(void);
@@ -574,6 +576,7 @@ static void widget_dispose(AwraWidget *w)
   a->in_dispose = 1;
   a->refs = 1; /* handlers may ref / unref while it goes */
   awra_anim_stop_for(w);
+  ticks_stop_for(w);
   BKContext *ctx = bk_ctx(w);
   if (ctx) {
     bk_forget(ctx, w); /* hover, grab, focus pointers into it */
@@ -2751,9 +2754,38 @@ typedef struct Anim {
   AwraDestroyNotify done;
   int state; /* 1: the hover / press state animation */
   float from_h, to_h, from_p, to_p;
+  bool begun;       /* a frame of it was drawn */
+  unsigned serial;  /* tells it from another at the same address */
+  unsigned visited; /* the pass that last ran it, or it began in */
   struct Anim *next;
 } Anim;
 static Anim *g_anims;
+
+/* A callback of every frame, until it returns false or its widget goes. */
+typedef struct Tick {
+  unsigned id;
+  AwraWidget *w;
+  double last;
+  bool begun;
+  AwraTickFunc fn;
+  void *data;
+  AwraDestroyNotify destroy;
+  unsigned visited;
+  struct Tick *next;
+} Tick;
+static Tick *g_ticks;
+static unsigned g_tick_id, g_anim_serial, g_pass;
+/* when frames were last run, and the timer standing in for them */
+static double g_ticked_at;
+static unsigned g_tick_guard;
+
+/* What a first frame counts for at most. The work that starts a motion (a
+ * folder's rows, a panel's layout) is over before the frame that shows it:
+ * counted in, the motion would begin half done. */
+#define FIRST_FRAME_MS 17.0
+static bool g_live_frame;
+bool awra_anims_tick(void);
+bool awra_anims_frame(void);
 
 double awra_ease_out_cubic(double t)
 {
@@ -2763,7 +2795,7 @@ double awra_ease_out_cubic(double t)
 
 bool awra_animating(void)
 {
-  return g_anims != NULL;
+  return g_anims != NULL || g_ticks != NULL;
 }
 
 static void anim_free(Anim *a, bool finished)
@@ -2775,14 +2807,120 @@ static void anim_free(Anim *a, bool finished)
   free(a);
 }
 
-/* Advances every animation to now; returns whether any is still running. */
-bool awra_anims_tick(void);
+static void tick_free(Tick *t)
+{
+  if (t->destroy) {
+    t->destroy(t->data);
+  }
+  free(t);
+}
+
+static Tick *tick_take(unsigned id)
+{
+  for (Tick **p = &g_ticks; *p; p = &(*p)->next) {
+    if ((*p)->id == id) {
+      Tick *t = *p;
+      *p = t->next;
+      return t;
+    }
+  }
+  return NULL;
+}
+
+void awra_widget_remove_tick(unsigned id)
+{
+  Tick *t = id ? tick_take(id) : NULL;
+  if (t) {
+    tick_free(t);
+  }
+}
+
+static void ticks_stop_for(AwraWidget *w)
+{
+  for (Tick **p = &g_ticks; *p;) {
+    if ((*p)->w == w) {
+      Tick *t = *p;
+      *p = t->next;
+      tick_free(t);
+      p = &g_ticks; /* its destroy may have changed the list */
+    }
+    else {
+      p = &(*p)->next;
+    }
+  }
+}
+
+/* No frame comes to a window that isn't there, or isn't shown: what waits for
+ * the end of a motion still gets it. */
+static bool tick_guard(void *data)
+{
+  (void)data;
+  if (!g_ticks) {
+    g_tick_guard = 0;
+    return false;
+  }
+  if (awra_now_ms() - g_ticked_at >= 90.0) {
+    awra_anims_tick();
+  }
+  return true;
+}
+
+unsigned awra_widget_add_tick(AwraWidget *w, AwraTickFunc fn, void *data, AwraDestroyNotify destroy)
+{
+  Tick *t = w && fn ? (Tick *)calloc(1, sizeof(Tick)) : NULL;
+  if (!t) {
+    if (destroy) {
+      destroy(data);
+    }
+    return 0;
+  }
+  t->id = ++g_tick_id ? g_tick_id : ++g_tick_id;
+  t->w = w;
+  t->last = awra_now_ms();
+  t->fn = fn;
+  t->data = data;
+  t->destroy = destroy;
+  t->visited = g_pass; /* from the next frame on */
+  t->next = g_ticks;
+  g_ticks = t;
+  if (!g_tick_guard) {
+    g_ticked_at = t->last;
+    g_tick_guard = awra_timeout_add(100, tick_guard, NULL, NULL);
+  }
+  awra_windows_request_frame();
+  return t->id;
+}
+
+double awra_glide(double at, double to, double dt)
+{
+  const double v = to + (at - to) * exp(-dt / 42.0);
+  return fabs(to - v) < 0.5 ? to : v;
+}
+
+/* Advances every animation to now; returns whether any is still running. A
+ * callback may start or stop others, its own included: each pass runs what
+ * is there one by one, found again from the start. */
 bool awra_anims_tick(void)
 {
   const double now = awra_now_ms();
-  Anim **p = &g_anims;
-  while (*p) {
-    Anim *a = *p;
+  const unsigned pass = ++g_pass;
+  g_ticked_at = now;
+  for (;;) {
+    Anim *a = g_anims;
+    while (a && a->visited == pass) {
+      a = a->next;
+    }
+    if (!a) {
+      break;
+    }
+    a->visited = pass;
+    const unsigned serial = a->serial;
+    if (!a->begun) {
+      a->begun = true;
+      if (g_live_frame && now - a->start > FIRST_FRAME_MS) {
+        a->start = now - FIRST_FRAME_MS;
+      }
+    }
     double t = a->ms > 0 ? (now - a->start) / a->ms : 1.0;
     const bool end = t >= 1.0;
     if (t > 1.0) {
@@ -2799,14 +2937,48 @@ bool awra_anims_tick(void)
       a->fn(a->w, awra_ease_out_cubic(t), a->data);
     }
     if (end) {
-      *p = a->next;
-      anim_free(a, true);
-    }
-    else {
-      p = &a->next;
+      for (Anim **p = &g_anims; *p; p = &(*p)->next) {
+        if ((*p)->serial == serial) { /* not stopped by its own last frame */
+          *p = a->next;
+          anim_free(a, true);
+          break;
+        }
+      }
     }
   }
-  return g_anims != NULL;
+  for (;;) {
+    Tick *t = g_ticks;
+    while (t && t->visited == pass) {
+      t = t->next;
+    }
+    if (!t) {
+      break;
+    }
+    t->visited = pass;
+    double dt = now - t->last;
+    if (!t->begun) {
+      t->begun = true;
+      dt = fmin(fmax(dt, 8.0), FIRST_FRAME_MS);
+    }
+    t->last = now;
+    const unsigned id = t->id;
+    AwraWidget *w = awra_widget_ref(t->w);
+    const bool more = t->fn(w, dt, t->data);
+    if (!more) {
+      awra_widget_remove_tick(id);
+    }
+    awra_widget_unref(w);
+  }
+  return awra_animating();
+}
+
+/* A frame of a window on screen. */
+bool awra_anims_frame(void)
+{
+  g_live_frame = true;
+  const bool more = awra_anims_tick();
+  g_live_frame = false;
+  return more;
 }
 
 AwraAnim *awra_anim_start(AwraWidget *w, unsigned ms, AwraAnimFunc fn, void *data,
@@ -2831,6 +3003,8 @@ AwraAnim *awra_anim_start(AwraWidget *w, unsigned ms, AwraAnimFunc fn, void *dat
   a->fn = fn;
   a->data = data;
   a->done = done;
+  a->serial = ++g_anim_serial;
+  a->visited = g_pass; /* from the next frame on */
   a->next = g_anims;
   g_anims = a;
   if (fn) {
@@ -2892,6 +3066,8 @@ void awra_animate_state(AwraWidget *w)
   a->from_p = tp > x->press_t ? tp : x->press_t;
   a->to_p = tp;
   x->press_t = a->from_p;
+  a->serial = ++g_anim_serial;
+  a->visited = g_pass; /* from the next frame on */
   a->next = g_anims;
   g_anims = a;
   awra_invalidate(w);

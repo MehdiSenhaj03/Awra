@@ -296,6 +296,13 @@ bool awra_signal_emit(AwraWidget *widget, const AwraArgs *args);
 
 AwraWidget *awra_widget_ref(AwraWidget *widget);
 void awra_widget_unref(AwraWidget *widget);
+/* Calls fn(widget, dt, data) at every frame of the screen, `dt` ms after the
+ * last one, until it returns false, awra_widget_remove_tick (id) or the
+ * widget goes (`destroy` is then called on data). Ids > 0. */
+typedef bool (*AwraTickFunc)(AwraWidget *widget, double dt, void *data);
+unsigned awra_widget_add_tick(AwraWidget *widget, AwraTickFunc fn, void *data,
+                              AwraDestroyNotify destroy);
+void awra_widget_remove_tick(unsigned id);
 /* Removes the widget from its parent (and closes it when it is a window). */
 void awra_widget_destroy(AwraWidget *widget);
 const char *awra_widget_type(const AwraWidget *widget);
@@ -1466,6 +1473,9 @@ double awra_collection_view_vvalue(AwraWidget *view);
  * its top or its bottom edge `end` at `align` of the view's height); -1
  * when empty. Read it before a reorder, set it after. */
 int awra_collection_view_get_anchor(AwraWidget *view, double *align, bool *end);
+/* The same for the row at `y` (logical px from the view's top), by its top
+ * edge: what a zoom under the pointer keeps there. -1: no items. */
+int awra_collection_view_get_anchor_at(AwraWidget *view, double y, double *align);
 void awra_collection_view_set_anchor(AwraWidget *view, int index, double align, bool end);
 void awra_collection_view_set_vvalue(AwraWidget *view, double value);
 /* An item shown as a drop destination (-1: none). */

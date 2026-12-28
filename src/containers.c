@@ -1509,6 +1509,11 @@ typedef struct ScrollExt {
   int content_w, content_h;
   int view_w;       /* the width hvalue was kept for (right to left) */
   bool shifting;    /* a list inside keeps its rows in place, not the user */
+  /* a wheel's notch: the tick that carries vvalue to glide_to (unless
+   * `instant`: notches move at once) */
+  unsigned glide_tick;
+  double glide_to;
+  bool instant;
   AwraWidget *vbar; /* the overlay scrollbar (scrollbar.c), its last child */
   /* edge fades (logical px; 0 none) and, while a frame draws, what lies
    * under each faded band: top rows then bottom rows */
@@ -1683,7 +1688,7 @@ static void scroll_draw_over(AwraWidget *w, AwraDraw *d)
   scroll_fade(w, d);
 }
 
-static void scroll_to(AwraWidget *w, double v, double h)
+static void scroll_move(AwraWidget *w, double v, double h)
 {
   ScrollExt *x = SX(w);
   const double ov = x->vvalue, oh = x->hvalue;
@@ -1698,6 +1703,36 @@ static void scroll_to(AwraWidget *w, double v, double h)
     awra_invalidate(w);
     awra_emit_simple(w, AWRA_SIGNAL_VALUE_CHANGED);
   }
+}
+
+/* A place asked for: a wheel's notch on its way there stops. */
+static void scroll_to(AwraWidget *w, double v, double h)
+{
+  ScrollExt *x = SX(w);
+  const unsigned id = x->glide_tick;
+  x->glide_tick = 0;
+  awra_widget_remove_tick(id);
+  scroll_move(w, v, h);
+}
+
+static bool scroll_glide(AwraWidget *w, double dt, void *data)
+{
+  (void)data;
+  ScrollExt *x = SX(w);
+  x->glide_to = fmin(x->glide_to, (double)BK_MAX(0, x->content_h - w->h));
+  const double v = awra_glide(x->vvalue, x->glide_to, dt);
+  const bool more = v != x->glide_to;
+  if (!more) {
+    x->glide_tick = 0;
+  }
+  scroll_move(w, v, x->hvalue);
+  return more;
+}
+
+void awra_scrolled_set_instant_internal(AwraWidget *w, bool instant);
+void awra_scrolled_set_instant_internal(AwraWidget *w, bool instant)
+{
+  SX(w)->instant = instant;
 }
 
 static int scroll_scroll(AwraWidget *w, BKEvent *e)
@@ -1723,6 +1758,18 @@ static int scroll_scroll(AwraWidget *w, BKEvent *e)
   if (x->whole_steps || (x->child && awra_widget_is(x->child, "AwraTileGrid"))) {
     sv = trunc(sv / k) * k;
     sh = trunc(sh / k) * k;
+  }
+  /* whole notches glide and add up (the other way: from what shows); a
+   * touchpad's fractions of one are a motion already */
+  if (sv != 0 && sh == 0 && !x->instant && e->wheel_y == floorf(e->wheel_y) &&
+      !awra_style_reduced_motion() && awra_widget_mapped(w))
+  {
+    const bool on = x->glide_tick && (x->glide_to - x->vvalue) * sv > 0;
+    x->glide_to = fmin(fmax((on ? x->glide_to : x->vvalue) + sv, 0.0), (double)(x->content_h - w->h));
+    if (!x->glide_tick && x->glide_to != x->vvalue) {
+      x->glide_tick = awra_widget_add_tick(w, scroll_glide, NULL, NULL);
+    }
+    return 1;
   }
   const double nv = x->vvalue + sv, nh = x->hvalue + sh;
   const double ov = x->vvalue, oh = x->hvalue;
@@ -1947,6 +1994,7 @@ void awra_scrolled_shift_internal(AwraWidget *w, double delta)
     return;
   }
   x->vvalue += delta;
+  x->glide_to += delta; /* a notch on its way goes as far */
   if (x->vvalue < 0) {
     x->vvalue = 0;
   }

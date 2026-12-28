@@ -333,6 +333,7 @@ static void scrolled_changed(AwraWidget *scroller, const AwraArgs *args, void *d
 }
 
 static bool place_arrivals(ConvExt *x);
+void awra_scrolled_set_instant_internal(AwraWidget *w, bool instant);
 
 static void conv_measure(AwraWidget *w, int o, int for_size, int *r_min, int *r_nat)
 {
@@ -682,6 +683,8 @@ AwraWidget *awra_conversation_view_new(void)
   awra_widget_unref(x->list);
   awra_child_insert(w, x->scroller, -1);
   awra_widget_unref(x->scroller);
+  /* it follows its end while near it: a notch leaves it in one move */
+  awra_scrolled_set_instant_internal(x->scroller, true);
   awra_signal_connect(x->scroller, AWRA_SIGNAL_VALUE_CHANGED, scrolled_changed, w, NULL);
   /* on glass, a hard edge under a header or above a composer reads as a seam */
   awra_scrolled_set_edge_fades(x->scroller, 16, 12);

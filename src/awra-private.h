@@ -566,6 +566,10 @@ AwraAnim *awra_anim_start(AwraWidget *w, unsigned ms, AwraAnimFunc fn, void *dat
 void awra_anim_stop_for(AwraWidget *w);
 bool awra_animating(void);
 double awra_ease_out_cubic(double t);
+/* Where a motion towards `to` is `dt` ms on: most of the way at once, the
+ * rest slower; the same whatever the screen's refresh rate, and `to` may
+ * change on the way without a jolt. Raster px: there under half of one. */
+double awra_glide(double at, double to, double dt);
 
 /* The window a widget is in (NULL: not in one), and its kit context. */
 AwraWidget *awra_window_of(const AwraWidget *w);

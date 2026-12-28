@@ -313,6 +313,13 @@ impl CollectionView {
         let i = unsafe { ffi::awra_collection_view_get_anchor(ptr!(self), &mut align, &mut end) };
         (i >= 0).then_some((i as usize, align, end))
     }
+    /// The row at `y` in the view (index, align of its top edge): what a zoom
+    /// under the pointer keeps there, given back to `set_anchor`.
+    pub fn anchor_at(&self, y: f64) -> Option<(usize, f64)> {
+        let mut align = 0.0;
+        let i = unsafe { ffi::awra_collection_view_get_anchor_at(ptr!(self), y, &mut align) };
+        (i >= 0).then_some((i as usize, align))
+    }
     pub fn set_anchor(&self, index: usize, align: f64, end: bool) {
         unsafe { ffi::awra_collection_view_set_anchor(ptr!(self), index as c_int, align, end) }
     }

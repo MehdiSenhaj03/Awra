@@ -13,6 +13,7 @@
 #include <stdio.h>
 
 bool awra_anims_tick(void);
+bool awra_anims_frame(void);
 void awra_map_tree(AwraWidget *w, bool mapped);
 AwraWidget *awra_header_new_default(AwraWidget *window);
 void awra_header_window_state_changed(AwraWidget *header);
@@ -1439,7 +1440,7 @@ static int on_close(void *data, BKWindow *bkw)
 
 static void on_frame(void *data, BKWindow *bkw)
 {
-  if (awra_anims_tick()) {
+  if (awra_anims_frame()) {
     awra_windows_request_frame();
   }
 }

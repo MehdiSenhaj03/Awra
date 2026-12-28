@@ -98,7 +98,7 @@ typedef struct CollExt {
   bool band_styled, band_accent, band_fade;
   float band_fill, band_border, band_radius;
   float band_strength; /* 1 while drawn, down to 0 as it lets go */
-  unsigned edge_timer;
+  unsigned edge_tick;
   int last_x, last_y;
   int resize_col, resize_w0;
   int header_hover;
@@ -113,7 +113,10 @@ typedef struct CollExt {
   float bar_t, bar_from, bar_to;
   double bar_start, bar_scrolled;
   bool bar_over;
-  unsigned fade_timer, conceal_timer;
+  unsigned fade_tick, conceal_timer;
+  /* a wheel's notch: the tick that carries vvalue to glide_to */
+  unsigned glide_tick;
+  double glide_to;
   AwraTextLayout **titles;
   /* groups (awra_collection_view_set_groups): items [gstart[g], gstart[g + 1])
    * under the heading gtitle[g]; with none, one group without a heading */
@@ -534,7 +537,9 @@ static void bind_one(AwraWidget *w, Bound *b, int index)
 static void unbind_all(AwraWidget *w)
 {
   CollExt *x = CX(w);
-  for (int k = 0; k < x->nvis; k++) {
+  /* the last first: the rows bound next take their cells back in the same
+   * places, and one that shows what it showed has nothing to lay out */
+  for (int k = x->nvis - 1; k >= 0; k--) {
     unbind_one(w, &x->vis[k]);
   }
   x->nvis = 0;
@@ -637,10 +642,29 @@ static void coll_measure(AwraWidget *w, int o, int for_size, int *r_min, int *r_
   }
 }
 
+static bool on_scrollbar(AwraWidget *w, int px, int py);
+
+/* What a still pointer is over once the items moved under it. */
+static void hover_again(AwraWidget *w)
+{
+  CollExt *x = CX(w);
+  BKContext *ctx = bk_ctx(w);
+  if (!ctx || !awra_hovered(w) || x->band || x->dnd || x->moving) {
+    return;
+  }
+  const int px = ctx->pointer_x, py = ctx->pointer_y;
+  const int i = on_scrollbar(w, px, py) ? -1 : index_at(w, px, py, NULL);
+  if (i != x->hover) {
+    x->hover = i;
+    awra_invalidate(w);
+  }
+}
+
 static void coll_allocate(AwraWidget *w)
 {
   compute_geometry(w);
   update_window(w);
+  hover_again(w);
 }
 
 /* ----------------------------------------------------------------------- */
@@ -788,6 +812,15 @@ static void coll_draw(AwraWidget *w, AwraDraw *d)
   }
 }
 
+/* The indicator's trough and slider lengths, raster px. */
+static void bar_lengths(const CollExt *x, float *r_trough, float *r_len)
+{
+  const float trough = (float)x->view_h - awra_pxf(4);
+  const float len = roundf(trough * (float)x->view_h / (float)x->content_h);
+  *r_trough = trough;
+  *r_len = fminf(fmaxf(len, awra_pxf(40)), trough);
+}
+
 static void coll_draw_over(AwraWidget *w, AwraDraw *d)
 {
   CollExt *x = CX(w);
@@ -817,9 +850,8 @@ static void coll_draw_over(AwraWidget *w, AwraDraw *d)
    * 5 px wide with a 1 px edge of the foreground at .4 (as measured on
    * GTK 4.22 under Awra 1), the inside nearly clear */
   if (x->content_h > x->view_h && x->bar_t > 0.0f) {
-    const float trough = (float)x->view_h - awra_pxf(4);
-    float len = roundf(trough * (float)x->view_h / (float)x->content_h);
-    len = fminf(fmaxf(len, awra_pxf(40)), trough);
+    float trough, len;
+    bar_lengths(x, &trough, &len);
     const float pos = floorf((float)(x->vvalue / (x->content_h - x->view_h)) * (trough - len));
     /* GTK's default theme: its own foreground, white in the dark variant */
     const float ink = awra_style_is_dark() ? 1.0f : 0.0f;
@@ -846,9 +878,10 @@ static void bar_dirty(AwraWidget *w)
 
 static bool conceal_tick(void *data);
 
-static bool fade_tick(void *data)
+static bool fade_tick(AwraWidget *w, double dt, void *data)
 {
-  AwraWidget *w = (AwraWidget *)data;
+  (void)dt;
+  (void)data;
   CollExt *x = CX(w);
   const double t = fmin(1.0, (awra_now_ms() - x->bar_start) / 1000.0);
   const double e = 1.0 - pow(1.0 - t, 3.0); /* gtk_progress_tracker_get_ease_out_cubic */
@@ -859,7 +892,7 @@ static bool fade_tick(void *data)
   }
   bar_dirty(w);
   if (t >= 1.0) {
-    x->fade_timer = 0;
+    x->fade_tick = 0;
     return false;
   }
   return true;
@@ -903,8 +936,8 @@ static void bar_fade(AwraWidget *w, float target)
   }
   x->bar_from = x->bar_t;
   x->bar_start = awra_now_ms();
-  if (!x->fade_timer) {
-    x->fade_timer = awra_timeout_add(16, fade_tick, w, NULL);
+  if (!x->fade_tick) {
+    x->fade_tick = awra_widget_add_tick(w, fade_tick, NULL, NULL);
   }
 }
 
@@ -919,7 +952,7 @@ static void show_bar(AwraWidget *w)
   bar_fade(w, 1.0f);
 }
 
-static void scroll_to_value(AwraWidget *w, double v)
+static void move_to_value(AwraWidget *w, double v)
 {
   CollExt *x = CX(w);
   const double maxv = BK_MAX(0, x->content_h - x->view_h);
@@ -934,14 +967,58 @@ static void scroll_to_value(AwraWidget *w, double v)
   awra_emit_simple(w, AWRA_SIGNAL_VALUE_CHANGED);
 }
 
+/* A wheel's notch stops carrying: something else places the view. */
+static void glide_stop(CollExt *x)
+{
+  const unsigned id = x->glide_tick;
+  x->glide_tick = 0;
+  awra_widget_remove_tick(id);
+}
+
+static void scroll_to_value(AwraWidget *w, double v)
+{
+  glide_stop(CX(w));
+  move_to_value(w, v);
+}
+
+static bool glide_tick(AwraWidget *w, double dt, void *data)
+{
+  (void)data;
+  CollExt *x = CX(w);
+  /* the content may have got shorter on the way */
+  x->glide_to = fmin(x->glide_to, (double)BK_MAX(0, x->content_h - x->view_h));
+  const double v = awra_glide(x->vvalue, x->glide_to, dt);
+  const bool more = v != x->glide_to;
+  if (!more) {
+    x->glide_tick = 0;
+  }
+  move_to_value(w, v);
+  return more;
+}
+
 static int coll_scroll(AwraWidget *w, BKEvent *e)
 {
   CollExt *x = CX(w);
   if (x->content_h <= x->view_h) {
     return 0;
   }
-  const double step = pow((double)BK_MAX(1, x->view_h), 2.0 / 3.0);
-  scroll_to_value(w, x->vvalue - e->wheel_y * step);
+  /* GTK: a step is page_size^(2/3) (logical) pixels */
+  const double k = awra_scale();
+  const double by = -e->wheel_y * pow((double)BK_MAX(1, x->view_h) / k, 2.0 / 3.0) * k;
+  const double maxv = x->content_h - x->view_h;
+  /* notches add up; the other way starts from what shows */
+  const bool on = x->glide_tick && (x->glide_to - x->vvalue) * by > 0;
+  const double to = fmin(fmax((on ? x->glide_to : x->vvalue) + by, 0.0), maxv);
+  /* a touchpad's fractions of a notch are a motion already */
+  const bool notch = e->wheel_y == floorf(e->wheel_y);
+  if (!notch || awra_style_reduced_motion() || !awra_widget_mapped(w)) {
+    scroll_to_value(w, to);
+    return 1;
+  }
+  x->glide_to = to;
+  if (!x->glide_tick && to != x->vvalue) {
+    x->glide_tick = awra_widget_add_tick(w, glide_tick, NULL, NULL);
+  }
   return 1;
 }
 
@@ -1059,43 +1136,47 @@ static void band_apply(AwraWidget *w)
   const double bx0 = fmin(x->band_x0, x->band_x1), bx1 = fmax(x->band_x0, x->band_x1);
   const double by0 = fmin(x->band_y0, x->band_y1), by1 = fmax(x->band_y0, x->band_y1);
   const bool ctrl = x->press_mods & BK_CTRL, shift = x->press_mods & BK_SHIFT;
+  const uint8_t *kept = ctrl || shift ? x->band_initial : NULL;
+  const bool some = x->tile_h > 0 && x->n > 0;
+  const int i0 = some ? first_item_from(x, BK_MAX(0, by0)) : 0, i1 = some ? BK_MIN(x->n - 1, last_item_to(x, by1)) : -1;
   int count = 0;
+  bool changed = false;
   for (int i = 0; i < x->n; i++) {
-    x->sel[i] = (ctrl || shift) && x->band_initial ? x->band_initial[i] : 0;
-  }
-  if (x->tile_h > 0 && x->n > 0) {
-    const int i0 = first_item_from(x, BK_MAX(0, by0)), i1 = BK_MIN(x->n - 1, last_item_to(x, by1));
-    for (int i = i0; i <= i1; i++) {
-      {
-        int rx, ry, rw, rh;
-        item_rect(w, i, &rx, &ry, &rw, &rh);
-        /* to content coordinates */
-        const double cx0 = rx - w->x, cy0 = ry - (w->y + x->header_h - x->vvalue);
-        double ix0 = cx0, ix1 = cx0 + rw;
-        if (x->layout == AWRA_COLLECTION_LIST && !x->whole_rows) {
-          /* a row is its name: the band must reach the first column's text */
-          ix0 = x->ncols ? x->cols[0].x : 0;
-          ix1 = x->ncols ? x->cols[0].x + x->cols[0].w : rw;
-        }
-        if (ix1 >= bx0 && ix0 <= bx1 && cy0 + rh >= by0 && cy0 <= by1) {
-          x->sel[i] = ctrl ? !x->sel[i] : 1;
-        }
+    uint8_t on = kept ? kept[i] : 0;
+    if (i >= i0 && i <= i1) {
+      int rx, ry, rw, rh;
+      item_rect(w, i, &rx, &ry, &rw, &rh);
+      /* to content coordinates */
+      const double cx0 = rx - w->x, cy0 = ry - (w->y + x->header_h - x->vvalue);
+      double ix0 = cx0, ix1 = cx0 + rw;
+      if (x->layout == AWRA_COLLECTION_LIST && !x->whole_rows) {
+        /* a row is its name: the band must reach the first column's text */
+        ix0 = x->ncols ? x->cols[0].x : 0;
+        ix1 = x->ncols ? x->cols[0].x + x->cols[0].w : rw;
+      }
+      if (ix1 >= bx0 && ix0 <= bx1 && cy0 + rh >= by0 && cy0 <= by1) {
+        on = ctrl ? !on : 1;
       }
     }
-  }
-  for (int i = 0; i < x->n; i++) {
-    count += x->sel[i] != 0;
+    changed |= x->sel[i] != on;
+    x->sel[i] = on;
+    count += on != 0;
   }
   x->sel_count = count;
-  coll_emit_selection(w);
+  if (changed) {
+    coll_emit_selection(w);
+  }
+  else {
+    awra_invalidate(w); /* the band itself moved */
+  }
 }
 
-static bool edge_tick(void *data)
+static bool edge_tick(AwraWidget *w, double dt, void *data)
 {
-  AwraWidget *w = (AwraWidget *)data;
+  (void)data;
   CollExt *x = CX(w);
   if (!x->band) {
-    x->edge_timer = 0;
+    x->edge_tick = 0;
     return false;
   }
   const int top = w->y + x->header_h, bottom = w->y + w->h;
@@ -1108,7 +1189,7 @@ static bool edge_tick(void *data)
   }
   if (dv != 0) {
     const double old = x->vvalue;
-    scroll_to_value(w, x->vvalue + dv);
+    scroll_to_value(w, x->vvalue + dv * fmin(dt, 50.0) / 16.0);
     if (x->vvalue != old) {
       x->band_y1 = x->last_y - (w->y + x->header_h) + x->vvalue;
       band_apply(w);
@@ -1227,6 +1308,7 @@ static int coll_press(AwraWidget *w, BKEvent *e)
   CollExt *x = CX(w);
   BKContext *ctx = bk_ctx(w);
   x->press_dbl = ctx && ctx->last_click_node == NULL;
+  glide_stop(x); /* what is pressed stays under the pointer */
   x->press_mods = e->mods;
   x->press_x = e->x;
   x->press_y = e->y;
@@ -1250,6 +1332,15 @@ static int coll_press(AwraWidget *w, BKEvent *e)
   }
   if (on_scrollbar(w, e->x, e->y)) {
     x->press_scrollbar = true;
+    /* the trough brings the slider there, then it is dragged */
+    float trough, len;
+    bar_lengths(x, &trough, &len);
+    const double range = x->content_h - x->view_h, room = trough - len;
+    const double at = e->y - (w->y + x->header_h), pos = x->vvalue / range * room;
+    if (room > 0 && (at < pos || at > pos + len)) {
+      scroll_to_value(w, (at - len / 2.0) / room * range);
+      x->press_v = x->vvalue;
+    }
     show_bar(w);
     return 1;
   }
@@ -1295,8 +1386,10 @@ static int coll_drag(AwraWidget *w, BKEvent *e)
     return 1;
   }
   if (x->press_scrollbar) {
-    const double track = x->view_h;
-    const double ratio = x->content_h > 0 ? (double)x->content_h / track : 1;
+    /* the slider stays under the pointer, also when it is longer than its share */
+    float trough, len;
+    bar_lengths(x, &trough, &len);
+    const double ratio = trough > len ? (x->content_h - x->view_h) / (double)(trough - len) : 0.0;
     scroll_to_value(w, x->press_v + (e->y - x->press_y) * ratio);
     show_bar(w);
     return 1;
@@ -1333,8 +1426,8 @@ static int coll_drag(AwraWidget *w, BKEvent *e)
     }
     x->band_x0 = awra_mirror_px(w, x->press_x) - w->x;
     x->band_y0 = x->press_y - (w->y + x->header_h) + x->press_v;
-    if (!x->edge_timer) {
-      x->edge_timer = awra_timeout_add(16, edge_tick, w, NULL);
+    if (!x->edge_tick) {
+      x->edge_tick = awra_widget_add_tick(w, edge_tick, NULL, NULL);
     }
   }
   x->band_x1 = BK_CLAMP(awra_mirror_px(w, e->x) - w->x, 0, w->w);
@@ -1595,14 +1688,8 @@ static void coll_finalize(AwraWidget *w)
   free(x->sel);
   free(x->band_initial);
   clear_groups(x);
-  if (x->fade_timer) {
-    awra_source_remove(x->fade_timer);
-  }
   if (x->conceal_timer) {
     awra_source_remove(x->conceal_timer);
-  }
-  if (x->edge_timer) {
-    awra_source_remove(x->edge_timer);
   }
   if (x->destroy) {
     x->destroy(x->data);
@@ -1758,6 +1845,7 @@ void awra_collection_view_set_layout(AwraWidget *w, AwraCollectionLayout layout)
     return;
   }
   drop_pools(w);
+  glide_stop(x);
   x->layout = layout;
   x->vvalue = 0;
   awra_widget_queue_resize(w);
@@ -1786,10 +1874,23 @@ void awra_collection_view_set_factory(AwraWidget *w, AwraCollectionSetup setup,
   awra_queue_allocate(w);
 }
 
+/* Other items came under a press or a marquee: what they held by index is
+ * no longer theirs. */
+static void forget_press(CollExt *x)
+{
+  if (x->press_index >= 0) {
+    x->press_index = -2; /* consumed: it must not carry another item */
+  }
+  free(x->band_initial);
+  x->band_initial = NULL;
+}
+
 void awra_collection_view_set_item_count(AwraWidget *w, int n)
 {
   CollExt *x = CX(w);
+  forget_press(x);
   unbind_all(w);
+  glide_stop(x);
   x->n = BK_MAX(0, n);
   /* other items: their groups are set again */
   clear_groups(x);
@@ -1855,6 +1956,7 @@ void awra_collection_view_items_changed(AwraWidget *w, int position, int removed
   position = BK_CLAMP(position, 0, x->n);
   removed = BK_CLAMP(removed, 0, x->n - position);
   added = BK_MAX(0, added);
+  forget_press(x);
   unbind_all(w);
   const int nn = x->n - removed + added;
   /* the selection follows the items that stay */
@@ -2293,11 +2395,9 @@ void awra_collection_view_set_cursor(AwraWidget *w, int index)
 
 void awra_collection_view_scroll_to(AwraWidget *w, int index)
 {
-  CollExt *x = CX(w);
-  if (x->tile_h <= 0 || x->view_h <= 0) {
-    /* not laid out yet: once it is */
-    compute_geometry(w);
-  }
+  /* the items may have changed since the last layout: where this one is, and
+   * how far the view scrolls, are read for those there now */
+  compute_geometry(w);
   reveal_index(w, index);
 }
 
@@ -2334,12 +2434,23 @@ int awra_collection_view_get_anchor(AwraWidget *w, double *r_align, bool *r_end)
   return first;
 }
 
+int awra_collection_view_get_anchor_at(AwraWidget *w, double y, double *r_align)
+{
+  CollExt *x = CX(w);
+  *r_align = 0.0;
+  if (x->n <= 0 || x->tile_h <= 0 || x->view_h <= 0) {
+    return -1;
+  }
+  const double at = fmin(fmax(y * awra_scale() - x->header_h, 0.0), (double)x->view_h);
+  const int i = BK_MIN(first_item_from(x, x->vvalue + at), x->n - 1);
+  *r_align = (item_top(x, i) - x->vvalue) / x->view_h;
+  return i;
+}
+
 void awra_collection_view_set_anchor(AwraWidget *w, int index, double align, bool end)
 {
   CollExt *x = CX(w);
-  if (x->tile_h <= 0 || x->view_h <= 0) {
-    compute_geometry(w);
-  }
+  compute_geometry(w); /* the items or their size may have changed */
   if (index < 0 || index >= x->n || x->tile_h <= 0) {
     return;
   }
@@ -2347,6 +2458,7 @@ void awra_collection_view_set_anchor(AwraWidget *w, int index, double align, boo
   const double v = (end ? top + x->tile_h : top) - align * x->view_h;
   const double maxv = BK_MAX(0, x->content_h - x->view_h);
   const double nv = v < 0 ? 0 : v > maxv ? maxv : v;
+  glide_stop(x);
   if (nv != x->vvalue) {
     x->vvalue = nv;
     show_bar(w);
@@ -2364,6 +2476,7 @@ void awra_collection_view_set_vvalue(AwraWidget *w, double value)
 {
   CollExt *x = CX(w);
   const double v = value * awra_scale();
+  glide_stop(x);
   if (v != x->vvalue) {
     x->vvalue = v;
     show_bar(w);

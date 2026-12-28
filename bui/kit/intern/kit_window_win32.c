@@ -438,18 +438,38 @@ static void vsync(void)
   }
 }
 
-/* The primary display's refresh interval in ms. */
+/* The primary display's refresh interval in ms (0: to be read again). */
+static double g_refresh_ms;
 static double refresh_ms(void)
 {
-  static double ms = 0.0;
+  double ms = g_refresh_ms;
   if (ms <= 0.0) {
     DEVMODEW dm;
     memset(&dm, 0, sizeof(dm));
     dm.dmSize = sizeof(dm);
     const int hz = EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm) ? (int)dm.dmDisplayFrequency : 0;
     ms = 1000.0 / (hz > 1 ? hz : 60);
+    g_refresh_ms = ms;
   }
   return ms;
+}
+
+/* Whether this window waits for the refresh: one does for all. With two
+ * open, each waiting in its turn, both ran at half the screen's rate. */
+static int paces(const BKWindow *win)
+{
+  static const BKWindow *leader;
+  static LARGE_INTEGER last;
+  LARGE_INTEGER now, freq;
+  QueryPerformanceCounter(&now);
+  QueryPerformanceFrequency(&freq);
+  const double since = (double)(now.QuadPart - last.QuadPart) * 1000.0 / (double)freq.QuadPart;
+  if (win != leader && since < 2.5 * refresh_ms()) {
+    return 0;
+  }
+  leader = win;
+  last = now;
+  return 1;
 }
 
 /* Milliseconds since the current animation frame began. */
@@ -1044,6 +1064,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         bk_layout_hook();
       }
       break;
+    case WM_DISPLAYCHANGE:
+      g_refresh_ms = 0.0; /* another screen, or another rate */
+      break;
     case WM_SETTINGCHANGE:
     case WM_DWMCOMPOSITIONCHANGED:
       win->state = -1; /* the blur capability may have changed */
@@ -1073,7 +1096,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
       if (win->want_frame) { /* the host asked for the next frame */
         bk_frame_ms = frame_ms(win);
         bk_frame_budget_ms = win->frame_vsync ? refresh_ms() : 0.0;
-        if (win->frame_vsync && bk_frame_ms < refresh_ms() - 1.5) {
+        if (win->frame_vsync && paces(win) && bk_frame_ms < refresh_ms() - 1.5) {
           vsync(); /* early: wait for the next refresh; late: start right away */
         }
         host_request(win);

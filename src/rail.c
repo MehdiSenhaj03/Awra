@@ -1225,9 +1225,10 @@ static void update_drag(AwraWidget *rail)
   awra_invalidate(list);
 }
 
-static bool autoscroll_tick(void *data)
+static bool autoscroll_tick(AwraWidget *rail, double dt, void *data)
 {
-  AwraWidget *rail = (AwraWidget *)data;
+  (void)dt;
+  (void)data;
   RailExt *x = RLX(rail);
   if (!x->dragging) {
     x->autoscroll = 0;
@@ -1260,7 +1261,7 @@ static bool autoscroll_tick(void *data)
 static void stop_autoscroll(RailExt *x)
 {
   if (x->autoscroll) {
-    awra_source_remove(x->autoscroll);
+    awra_widget_remove_tick(x->autoscroll);
   }
   x->autoscroll = 0;
   x->autoscroll_time = 0;
@@ -1408,7 +1409,7 @@ static int entry_drag(AwraWidget *item, BKEvent *e)
   const float edge = AUTOSCROLL_EDGE * awra_scale();
   if (!x->autoscroll && (x->pointer_view_y < edge || x->pointer_view_y > x->scroller->h - edge)) {
     x->autoscroll_time = 0;
-    x->autoscroll = awra_timeout_add(16, autoscroll_tick, rail, NULL);
+    x->autoscroll = awra_widget_add_tick(rail, autoscroll_tick, NULL, NULL);
   }
   return 1;
 }

@@ -481,6 +481,13 @@ extern "C" {
     pub fn awra_source_remove(id: c_uint);
     pub fn awra_backend() -> *const c_char;
     pub fn awra_now_ms() -> f64;
+    pub fn awra_widget_add_tick(
+        widget: *mut AwraWidget,
+        fn_: Option<unsafe extern "C" fn(*mut AwraWidget, f64, *mut c_void) -> bool>,
+        data: *mut c_void,
+        destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+    ) -> c_uint;
+    pub fn awra_widget_remove_tick(id: c_uint);
     pub fn awra_signal_connect(
         widget: *mut AwraWidget,
         signal: c_int,
@@ -1598,6 +1605,11 @@ extern "C" {
         view: *mut AwraWidget,
         align: *mut f64,
         end: *mut bool,
+    ) -> c_int;
+    pub fn awra_collection_view_get_anchor_at(
+        view: *mut AwraWidget,
+        y: f64,
+        align: *mut f64,
     ) -> c_int;
     pub fn awra_collection_view_set_anchor(
         view: *mut AwraWidget,

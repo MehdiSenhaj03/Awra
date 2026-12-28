@@ -1692,30 +1692,41 @@ pub enum InputPurpose {
 
 /// A tick callback (runs every frame on the UI thread until removed).
 #[derive(Debug)]
-pub struct TickCallbackId(crate::glib::SourceId);
+pub struct TickCallbackId(std::ffi::c_uint);
 impl TickCallbackId {
     pub fn remove(self) {
-        self.0.remove()
+        unsafe { ffi::awra_widget_remove_tick(self.0) }
     }
 }
 
+type Tick = std::rc::Rc<std::cell::RefCell<dyn FnMut(&Widget, &FrameClock) -> crate::glib::ControlFlow>>;
+
+unsafe extern "C" fn tick_cb(w: *mut ffi::AwraWidget, _dt: f64, data: *mut c_void) -> bool {
+    // held while it runs: it may remove itself
+    let f = (*(data as *const Tick)).clone();
+    let widget: Widget = Widget::from_none(w);
+    let more = (f.borrow_mut())(&widget, &FrameClock);
+    more == crate::glib::ControlFlow::Continue
+}
+
+unsafe extern "C" fn tick_free(data: *mut c_void) {
+    drop(Box::from_raw(data as *mut Tick));
+}
+
 impl Widget {
-    /// Calls `f` about every frame (16 ms) while it returns Continue.
+    /// Calls `f` at every frame of the screen while it returns Continue and
+    /// the widget lives.
     pub fn add_tick_callback<
         F: FnMut(&Widget, &FrameClock) -> crate::glib::ControlFlow + 'static,
     >(
         &self,
-        mut f: F,
+        f: F,
     ) -> TickCallbackId {
-        let weak = self.downgrade();
-        let clock = FrameClock;
-        TickCallbackId(crate::glib::timeout_add_local(
-            std::time::Duration::from_millis(16),
-            move || match weak.upgrade() {
-                Some(w) => f(&w, &clock),
-                None => crate::glib::ControlFlow::Break,
-            },
-        ))
+        let f: Tick = std::rc::Rc::new(std::cell::RefCell::new(f));
+        let data = Box::into_raw(Box::new(f)) as *mut c_void;
+        TickCallbackId(unsafe {
+            ffi::awra_widget_add_tick(self.as_ptr(), Some(tick_cb), data, Some(tick_free))
+        })
     }
 }
 
