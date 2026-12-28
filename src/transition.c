@@ -23,6 +23,7 @@
 typedef struct TransitionExt {
   AwraWidget *child;
   AwraTexture *outgoing; /* the frame before the change, raster px */
+  int out_w, out_h;      /* its size: the bin may get another during the motion */
   int fixed_top;         /* logical px kept in place at the top */
   float offset[2];       /* logical px the new frame comes from */
   float shift[2];        /* raster px the child is moved by, now */
@@ -82,7 +83,8 @@ static void transition_draw(AwraWidget *w, AwraDraw *d)
   d->opacity = saved * (float)(1.0 - x->progress / OUTGOING_SPAN);
   const int top = fixed_px(w);
   bk_clip_push(w->x, w->y + top, w->w, w->h - top);
-  awra_paint_texture(d, x->outgoing, (AwraBox){w->x + dx, w->y + dy, (float)w->w, (float)w->h}, 0.0f, 0);
+  awra_paint_texture(d, x->outgoing,
+                     (AwraBox){w->x + dx, w->y + dy, (float)x->out_w, (float)x->out_h}, 0.0f, 0);
   bk_clip_pop();
   d->opacity = saved;
 }
@@ -97,7 +99,8 @@ static void transition_draw_over(AwraWidget *w, AwraDraw *d)
     return;
   }
   bk_clip_push(w->x, w->y, w->w, top);
-  awra_paint_texture(d, x->outgoing, awra_box_of(w), 0.0f, 0);
+  awra_paint_texture(d, x->outgoing,
+                     (AwraBox){(float)w->x, (float)w->y, (float)x->out_w, (float)x->out_h}, 0.0f, 0);
   bk_clip_pop();
 }
 
@@ -238,6 +241,8 @@ void awra_transition_bin_play(AwraWidget *w, double dx, double dy)
   if (r && !BUI_raster_is_gpu(r) && BUI_raster_pixels(r)) {
     x->outgoing = awra_texture_new_argb_region(BUI_raster_pixels(r), BUI_raster_width(r),
                                                BUI_raster_height(r), w->x, w->y, w->w, w->h);
+    x->out_w = w->w;
+    x->out_h = w->h;
   }
   x->offset[0] = (float)dx;
   x->offset[1] = (float)dy;
