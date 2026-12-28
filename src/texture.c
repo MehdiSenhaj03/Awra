@@ -341,42 +341,104 @@ bool awra_texture_download(const AwraTexture *t, uint8_t *rgba, int stride)
 /* Draws a texture into box (x, y, w, h), raster pixels, with rounded
  * corners, fitted (0 fill, 1 contain, 2 cover, 3 scale-down) and clipped to
  * the box. */
-/* GL's bilinear sample of a level at texel coordinates (u, v) in pixels
- * (CLAMP_TO_EDGE), premultiplied channels as floats */
-static void bilinear(const uint32_t *px, int w, int h, float u, float v, float out[4])
-{
-  u -= 0.5f;
-  v -= 0.5f;
-  const int x0 = (int)floorf(u), y0 = (int)floorf(v);
-  const float fx = u - (float)x0, fy = v - (float)y0;
-  for (int k = 0; k < 4; k++) {
-    out[k] = 0.0f;
-  }
-  for (int j = 0; j < 2; j++) {
-    const int y = BK_MAX(0, BK_MIN(h - 1, y0 + j));
-    for (int i = 0; i < 2; i++) {
-      const int x = BK_MAX(0, BK_MIN(w - 1, x0 + i));
-      const float wgt = (i ? fx : 1.0f - fx) * (j ? fy : 1.0f - fy);
-      const uint32_t p = px[(size_t)y * w + x];
-      out[0] += wgt * (float)(p >> 24);
-      out[1] += wgt * (float)((p >> 16) & 255);
-      out[2] += wgt * (float)((p >> 8) & 255);
-      out[3] += wgt * (float)(p & 255);
-    }
-  }
-}
+/* A pixel's premultiplied channels as floats: alpha, red, green, blue. The
+ * four go together where the processor has the instructions (thumbnails are
+ * resampled while a zoom is on its way); the pixels are the same either way
+ * (tests/test_texture_reduced.c). */
+#if defined(__SSE2__) || defined(_M_X64)
+#  include <emmintrin.h>
+#  define PIXEL_SSE2 1
+typedef __m128 Pixel;
 
-static uint32_t pack(const float c[4])
+static inline Pixel pixel_load(uint32_t p)
+{
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i v = _mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128((int)p), zero), zero);
+  return _mm_cvtepi32_ps(_mm_shuffle_epi32(v, _MM_SHUFFLE(0, 1, 2, 3)));
+}
+static inline Pixel pixel_scale(Pixel p, float k)
+{
+  return _mm_mul_ps(p, _mm_set1_ps(k));
+}
+static inline Pixel pixel_add(Pixel a, Pixel b)
+{
+  return _mm_add_ps(a, b);
+}
+static inline Pixel pixel_mix(Pixel a, Pixel b, float t)
+{
+  return _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), _mm_set1_ps(t)));
+}
+static inline uint32_t pixel_pack(Pixel p)
+{
+  const __m128 f = _mm_min_ps(_mm_max_ps(_mm_add_ps(p, _mm_set1_ps(0.5f)), _mm_setzero_ps()), _mm_set1_ps(255.0f));
+  /* (whole numbers from 0 to 255: they fit 16 bits; no channel over alpha) */
+  __m128i v = _mm_packs_epi32(_mm_cvttps_epi32(f), _mm_setzero_si128());
+  v = _mm_min_epi16(v, _mm_shufflelo_epi16(v, 0));
+  v = _mm_shufflelo_epi16(v, _MM_SHUFFLE(0, 1, 2, 3));
+  return (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(v, v));
+}
+#else
+typedef struct Pixel {
+  float c[4];
+} Pixel;
+
+static inline Pixel pixel_load(uint32_t p)
+{
+  const Pixel r = {{(float)(p >> 24), (float)((p >> 16) & 255), (float)((p >> 8) & 255), (float)(p & 255)}};
+  return r;
+}
+static inline Pixel pixel_scale(Pixel p, float k)
+{
+  for (int i = 0; i < 4; i++) {
+    p.c[i] *= k;
+  }
+  return p;
+}
+static inline Pixel pixel_add(Pixel a, Pixel b)
+{
+  for (int i = 0; i < 4; i++) {
+    a.c[i] += b.c[i];
+  }
+  return a;
+}
+static inline Pixel pixel_mix(Pixel a, Pixel b, float t)
+{
+  for (int i = 0; i < 4; i++) {
+    a.c[i] += (b.c[i] - a.c[i]) * t;
+  }
+  return a;
+}
+static inline uint32_t pixel_pack(Pixel p)
 {
   uint32_t v[4];
   for (int k = 0; k < 4; k++) {
-    const float f = c[k] + 0.5f;
+    const float f = p.c[k] + 0.5f;
     v[k] = f <= 0.0f ? 0u : f >= 255.0f ? 255u : (uint32_t)f;
   }
   for (int k = 1; k < 4; k++) {
     v[k] = v[k] > v[0] ? v[0] : v[k];
   }
   return v[0] << 24 | v[1] << 16 | v[2] << 8 | v[3];
+}
+#endif
+
+/* GL's bilinear sample of a level at texel coordinates (u, v) in pixels
+ * (CLAMP_TO_EDGE) */
+static inline Pixel bilinear(const uint32_t *px, int w, int h, float u, float v)
+{
+  u -= 0.5f;
+  v -= 0.5f;
+  int x0 = (int)u, y0 = (int)v;
+  x0 -= (float)x0 > u; /* floorf */
+  y0 -= (float)y0 > v;
+  const float fx = u - (float)x0, fy = v - (float)y0;
+  const int xa = BK_MAX(0, BK_MIN(w - 1, x0)), xb = BK_MAX(0, BK_MIN(w - 1, x0 + 1));
+  const uint32_t *ra = px + (size_t)BK_MAX(0, BK_MIN(h - 1, y0)) * w;
+  const uint32_t *rb = px + (size_t)BK_MAX(0, BK_MIN(h - 1, y0 + 1)) * w;
+  Pixel p = pixel_scale(pixel_load(ra[xa]), (1.0f - fx) * (1.0f - fy));
+  p = pixel_add(p, pixel_scale(pixel_load(ra[xb]), fx * (1.0f - fy)));
+  p = pixel_add(p, pixel_scale(pixel_load(rb[xa]), (1.0f - fx) * fy));
+  return pixel_add(p, pixel_scale(pixel_load(rb[xb]), fx * fy));
 }
 
 /* level 0 as premultiplied ARGB */
@@ -428,9 +490,7 @@ static bool make_mips(AwraTexture *t)
     const float kx = (float)pw / w, ky = (float)ph / h;
     for (int y = 0; y < h; y++) {
       for (int x = 0; x < w; x++) {
-        float c[4];
-        bilinear(prev, pw, ph, (x + 0.5f) * kx, (y + 0.5f) * ky, c);
-        lv[(size_t)y * w + x] = pack(c);
+        lv[(size_t)y * w + x] = pixel_pack(bilinear(prev, pw, ph, (x + 0.5f) * kx, (y + 0.5f) * ky));
       }
     }
     t->mips[i] = lv;
@@ -522,29 +582,28 @@ static bool texture_sampled(AwraTexture *t, float bx, float by, float bw, float 
   const float mix = d2 > d1 ? fminf(1.0f, fmaxf(0.0f, lambda - floorf(lambda))) : 0.0f;
   int w1, h1, w2, h2;
   const uint32_t *l1 = level(t, d1, &w1, &h1), *l2 = level(t, d2, &w2, &h2);
+  /* away from the edges and the corners, a pixel is covered whole */
+  const float in = radius > 0.0f ? fminf(radius, fminf(bw, bh) * 0.5f) : 0.0f;
   for (int y = 0; y < dh; y++) {
     const float py = (float)(Y0 + y) + 0.5f;
     const float v = (src[1] + (py - by) * sy) / t->h; /* normalized */
+    const bool row_in = py - 1.0f >= by && py + 1.0f <= by + bh;
+    const bool row_mid = py - 1.0f >= by + in && py + 1.0f <= by + bh - in;
     for (int x = 0; x < dw; x++) {
       const float px = (float)(X0 + x) + 0.5f;
-      const float cov = gsk_coverage(px, py, bx, by, bx + bw, by + bh, radius);
+      const bool whole = row_in && (row_mid ? px - 1.0f >= bx && px + 1.0f <= bx + bw :
+                                              px - 1.0f >= bx + in && px + 1.0f <= bx + bw - in);
+      const float cov = whole ? 1.0f : gsk_coverage(px, py, bx, by, bx + bw, by + bh, radius);
       if (cov <= 0.0f) {
         out[(size_t)y * dw + x] = 0;
         continue;
       }
       const float u = (src[0] + (px - bx) * sx) / t->w;
-      float a[4], b[4];
-      bilinear(l1, w1, h1, u * w1, v * h1, a);
+      Pixel p = bilinear(l1, w1, h1, u * w1, v * h1);
       if (mix > 0.0f) {
-        bilinear(l2, w2, h2, u * w2, v * h2, b);
-        for (int k = 0; k < 4; k++) {
-          a[k] += (b[k] - a[k]) * mix;
-        }
+        p = pixel_mix(p, bilinear(l2, w2, h2, u * w2, v * h2), mix);
       }
-      for (int k = 0; k < 4; k++) {
-        a[k] *= cov;
-      }
-      out[(size_t)y * dw + x] = pack(a);
+      out[(size_t)y * dw + x] = pixel_pack(whole ? p : pixel_scale(p, cov));
     }
   }
   if (t->small) {
